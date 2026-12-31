@@ -150,6 +150,7 @@ void Main() {
     int round_number = 1;
     int selected_player_idx = 1; // Selected human player in Setup
     AIStyle ai_style = AIStyle::Balanced;
+    bool solo_app_mode = false; // Default OFF: real-world tabletop assistant mode
     bool show_ai_thinking = true;
     bool auto_confirm_ai = false;
 
@@ -195,16 +196,49 @@ void Main() {
         return act;
     };
 
-    // Remaining deck after subtracting currently assigned human cards (and revealed AI/? cards in Reveal)
+    // Whether player `idx`'s card should be hidden on screen (prevents human peeking in solo_app_mode!)
+    auto should_hide_card_on_screen = [&](int idx) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(players.size())) return true;
+        const auto& p = players[idx];
+        if (p.lives <= 0) return false;
+        if (!solo_app_mode) {
+            // Tabletop assistant mode: AI card is hidden until Reveal; human cards are visible
+            return p.is_ai && !(phase == Phase::Reveal && p.revealed_card.has_value());
+        }
+        // App-only play mode:
+        if (phase == Phase::Reveal) return false; // All cards revealed!
+        if (phase == Phase::Setup) return true;   // Not dealt yet
+        int active_humans = 0;
+        for (const auto& pl : players) {
+            if (pl.lives > 0 && !pl.is_ai) active_humans++;
+        }
+        if (active_humans == 0) return false; // All-AI spectator mode: show all cards!
+        if (active_humans == 1) return !p.is_ai; // Solo human vs AI(s): hide human's own card, show AI cards!
+        // Multi-human hot-seat: hide current human's card on their turn, hide all human cards on AI's turn
+        if (current_turn_idx >= 0 && current_turn_idx < static_cast<int>(players.size()) && !players[current_turn_idx].is_ai) {
+            return idx == current_turn_idx;
+        }
+        return !p.is_ai;
+    };
+
+    // Remaining deck after subtracting cards currently visible on screen (never leaks hidden cards!)
     auto get_deck_after_assigned = [&]() -> DeckState {
         DeckState rem = deck;
-        for (const auto& p : players) {
+        for (int i = 0; i < static_cast<int>(players.size()); ++i) {
+            const auto& p = players[i];
             if (p.lives <= 0) continue;
-            if (!p.is_ai && p.card.has_value()) {
-                rem.take(*p.card);
-            }
-            if (phase == Phase::Reveal && p.is_ai && p.revealed_card.has_value()) {
-                rem.take(*p.revealed_card);
+            if (!solo_app_mode) {
+                if (!p.is_ai && p.card.has_value()) {
+                    rem.take(*p.card);
+                }
+                if (phase == Phase::Reveal && p.is_ai && p.revealed_card.has_value()) {
+                    rem.take(*p.revealed_card);
+                }
+            } else {
+                // Only subtract cards that are currently visible on screen (or all cards in Reveal)
+                if (!should_hide_card_on_screen(i) && p.card.has_value()) {
+                    rem.take(*p.card);
+                }
             }
         }
         if (phase == Phase::Reveal && revealed_quest_card.has_value()) {
@@ -293,22 +327,23 @@ void Main() {
 
         int ai_active_pos = -1;
         std::vector<std::optional<CardType>> vis(act.size(), std::nullopt);
+        DeckState rem_for_ai = deck;
         for (int i = 0; i < static_cast<int>(act.size()); ++i) {
             int pid = act[i];
             if (pid == target_ai_pid) {
                 ai_active_pos = i;
-            } else if (!players[pid].is_ai) {
+            } else if (solo_app_mode || !players[pid].is_ai) {
                 vis[i] = players[pid].card;
+                if (vis[i].has_value()) rem_for_ai.take(*vis[i]);
             }
-            // Note: other AIs' cards are also hidden (nullopt) unless revealed
+            // Note: in tabletop mode, other AIs' cards are hidden (nullopt); in solo_app_mode, AI sees all other players' cards!
         }
         if (ai_active_pos < 0) return;
 
         std::vector<int> act_lives;
         act_lives.reserve(act.size());
         for (int pid : act) act_lives.push_back(players[pid].lives);
-        DeckState rem = get_deck_after_assigned();
-        latest_ai = analyze_and_decide(act, ai_active_pos, vis, rem, bid_history, current_bid, ai_style, act_lives, &opponent_tracker);
+        latest_ai = analyze_and_decide(act, ai_active_pos, vis, rem_for_ai, bid_history, current_bid, ai_style, act_lives, &opponent_tracker);
     };
 
     auto apply_bid_or_coyote = [&](int pid, bool is_coyote, int bid_val) {
@@ -319,9 +354,41 @@ void Main() {
             phase = Phase::Reveal;
             for (auto& p : players) p.revealed_card = std::nullopt;
             revealed_quest_card = std::nullopt;
-            reveal_input.clear();
-            reveal_input.active = true;
-            set_status(players[pid].display_name(pid) + U" が「コヨーテ！」と宣言しました。答え合わせしてください。");
+            if (solo_app_mode) {
+                bool has_q = false;
+                DeckState undealt = deck;
+                for (auto& p : players) {
+                    if (p.lives <= 0) continue;
+                    if (p.is_ai && p.card.has_value()) p.revealed_card = p.card;
+                    if (p.card.has_value()) {
+                        undealt.take(*p.card);
+                        if (*p.card == CardType::CQuest) has_q = true;
+                    }
+                }
+                if (has_q) {
+                    DeckState full_deck;
+                    DeckState discard_pool;
+                    for (int c = 0; c < NUM_CARD_TYPES; ++c) {
+                        discard_pool.counts[c] = std::max(0, full_deck.counts[c] - deck.counts[c]);
+                    }
+                    const DeckState& src = (undealt.total() > 0) ? undealt
+                                         : (discard_pool.total() > 0 ? discard_pool : full_deck);
+                    std::vector<CardType> qbag;
+                    for (int c = 0; c < NUM_CARD_TYPES; ++c) {
+                        for (int k = 0; k < src.counts[c]; ++k) qbag.push_back(static_cast<CardType>(c));
+                    }
+                    if (!qbag.empty()) {
+                        revealed_quest_card = qbag[rng() % qbag.size()];
+                    }
+                }
+                reveal_input.clear();
+                reveal_input.active = false;
+                set_status(players[pid].display_name(pid) + U" が「コヨーテ！」と宣言しました！結果を確認して Enter で次へ。");
+            } else {
+                reveal_input.clear();
+                reveal_input.active = true;
+                set_status(players[pid].display_name(pid) + U" が「コヨーテ！」と宣言しました。答え合わせしてください。");
+            }
         } else {
             bid_history.push_back({ pid, false, bid_val });
             current_bid = bid_val;
@@ -361,11 +428,30 @@ void Main() {
     };
 
     auto start_round = [&]() {
-        if (!all_active_humans_have_cards()) {
-            set_status(U"参加中の全人間プレイヤーにカードを設定してください (2人以上必要)。", true);
+        auto act = get_active_indices();
+        if (act.size() < 2) {
+            set_status(U"参加中のプレイヤーが2人以上必要です。ライフを回復してください。", true);
             return;
         }
-        auto act = get_active_indices();
+        if (solo_app_mode) {
+            if (deck.total() < static_cast<int>(act.size())) {
+                deck.reset();
+            }
+            for (auto& p : players) p.card = std::nullopt;
+            std::vector<CardType> bag;
+            for (int c = 0; c < NUM_CARD_TYPES; ++c) {
+                for (int k = 0; k < deck.counts[c]; ++k) bag.push_back(static_cast<CardType>(c));
+            }
+            std::shuffle(bag.begin(), bag.end(), rng);
+            for (size_t i = 0; i < act.size() && i < bag.size(); ++i) {
+                players[act[i]].card = bag[i];
+            }
+        } else {
+            if (!all_active_humans_have_cards()) {
+                set_status(U"参加中の全人間プレイヤーにカードを設定してください (2人以上必要)。", true);
+                return;
+            }
+        }
         deck_before_round = deck;
         phase = Phase::Bidding;
         current_turn_idx = act.empty() ? 0 : act[0];
@@ -450,27 +536,49 @@ void Main() {
         draw_phase_pill(386, U"2. 宣言フェーズ", phase == Phase::Bidding);
         draw_phase_pill(512, U"3. 答え合わせ", phase == Phase::Reveal);
 
+        if (draw_button(RectF(638, 11, 136, 34), fontSmall,
+                        solo_app_mode ? U"アプリ対戦: ON" : U"アプリ対戦: OFF",
+                        solo_app_mode ? ColorF(0.18, 0.52, 0.68) : ColorF(0.24, 0.26, 0.32),
+                        solo_app_mode ? ColorF(0.24, 0.64, 0.82) : ColorF(0.34, 0.36, 0.44),
+                        ColorF(Palette::White), phase == Phase::Setup, 13)) {
+            solo_app_mode = !solo_app_mode;
+            for (auto& p : players) {
+                p.card = std::nullopt;
+                p.revealed_card = std::nullopt;
+            }
+            if (solo_app_mode) {
+                show_ai_thinking = false;
+                setup_card_input.active = false;
+                set_status(U"アプリ単体対戦モード ON: 自動配牌で対戦できます (思考表示はネタバレ防止でOFF)。");
+            } else {
+                show_ai_thinking = true;
+                select_next_unassigned_human();
+                setup_card_input.active = true;
+                set_status(U"リアル対戦アシストモード (デフォルト) に戻しました。");
+            }
+        }
+
         String styleLabel = (ai_style == AIStyle::Conservative) ? U"AI方針: 堅実"
                           : (ai_style == AIStyle::Balanced)     ? U"AI方針: 最適"
                                                                 : U"AI方針: 強気";
-        if (draw_button(RectF(W - 510, 11, 130, 34), fontSmall, styleLabel,
-                        ColorF(0.22, 0.26, 0.35), ColorF(0.30, 0.35, 0.46), ColorF(Palette::White), true, 14)) {
+        if (draw_button(RectF(782, 11, 118, 34), fontSmall, styleLabel,
+                        ColorF(0.22, 0.26, 0.35), ColorF(0.30, 0.35, 0.46), ColorF(Palette::White), true, 13)) {
             ai_style = static_cast<AIStyle>((static_cast<int>(ai_style) + 1) % 3);
             if (phase == Phase::Bidding) recompute_ai_analysis();
         }
 
-        if (draw_button(RectF(W - 372, 11, 140, 34), fontSmall,
+        if (draw_button(RectF(908, 11, 136, 34), fontSmall,
                         show_ai_thinking ? U"AI思考表示: ON" : U"AI思考表示: OFF",
                         show_ai_thinking ? ColorF(0.18, 0.46, 0.40) : ColorF(0.25, 0.25, 0.30),
                         show_ai_thinking ? ColorF(0.24, 0.56, 0.48) : ColorF(0.34, 0.34, 0.40),
-                        ColorF(Palette::White), true, 14)) {
+                        ColorF(Palette::White), true, 13)) {
             show_ai_thinking = !show_ai_thinking;
         }
 
         DeckState remDeckNow = get_deck_after_assigned();
-        if (draw_button(RectF(W - 224, 11, 208, 34), fontSmall,
+        if (draw_button(RectF(1052, 11, 212, 34), fontSmall,
                         U"山札リセット (残 " + Format(remDeckNow.total()) + U"/36)",
-                        ColorF(0.62, 0.34, 0.16), ColorF(0.75, 0.42, 0.20), ColorF(Palette::White), true, 14)) {
+                        ColorF(0.62, 0.34, 0.16), ColorF(0.75, 0.42, 0.20), ColorF(Palette::White), true, 13)) {
             deck.reset();
             if (phase == Phase::Bidding) recompute_ai_analysis();
             set_status(U"山札を初期状態 (36枚) にリセットしました。");
@@ -520,7 +628,7 @@ void Main() {
             RectF row(leftPanel.x + 10, rowStartY + i * (rowH + 5), leftPanel.w - 20, rowH);
             bool alive = (p.lives > 0);
             bool isTurn = (phase == Phase::Bidding && current_turn_idx == i);
-            bool isSelected = (phase == Phase::Setup && selected_player_idx == i && !p.is_ai);
+            bool isSelected = (phase == Phase::Setup && !solo_app_mode && selected_player_idx == i && !p.is_ai);
 
             ColorF rowBg = !alive ? ColorF(0.11, 0.12, 0.14)
                          : isTurn ? ColorF(0.19, 0.28, 0.40)
@@ -614,7 +722,7 @@ void Main() {
                     else if (selected_player_idx == i + 1) selected_player_idx = i;
                     swapped = true;
                 }
-                if (!swapped && alive && !p.is_ai) {
+                if (!swapped && alive && !p.is_ai && !solo_app_mode) {
                     RectF selBtn(row.x + 188, row.y + rowH - 25, 62, 20);
                     if (draw_button(selBtn, fontSmall,
                                     isSelected ? U"入力中" : U"カード選択",
@@ -636,6 +744,19 @@ void Main() {
             if (!alive) {
                 cardBox.rounded(6).draw(ColorF(0.14, 0.15, 0.18));
                 fontSmall(U"---").drawAt(13, cardBox.center(), ColorF(0.45, 0.48, 0.52));
+            } else if (solo_app_mode) {
+                if (phase == Phase::Setup) {
+                    cardBox.rounded(6).draw(ColorF(0.17, 0.21, 0.27));
+                    cardBox.rounded(6).drawFrame(1, 0, ColorF(0.32, 0.46, 0.60));
+                    fontSmall(U"自動配牌").drawAt(12, cardBox.center(), ColorF(0.62, 0.80, 0.94));
+                } else if (should_hide_card_on_screen(i)) {
+                    cardBox.rounded(6).draw(ColorF(0.22, 0.20, 0.16));
+                    cardBox.rounded(6).drawFrame(1, 0, ColorF(0.75, 0.60, 0.25));
+                    fontSmall(U"非公開").drawAt(13, cardBox.center(), ColorF(0.95, 0.80, 0.40));
+                } else if (p.card.has_value()) {
+                    cardBox.rounded(6).draw(card_color(*p.card));
+                    fontBold(card_label_u32(*p.card)).drawAt(17, cardBox.center(), ColorF(Palette::White));
+                }
             } else if (p.is_ai) {
                 if (phase == Phase::Reveal && p.revealed_card.has_value()) {
                     cardBox.rounded(6).draw(card_color(*p.revealed_card));
@@ -707,7 +828,68 @@ void Main() {
             }
         };
 
-        if (phase == Phase::Setup) {
+        if (phase == Phase::Setup && solo_app_mode) {
+            auto act = get_active_indices();
+            fontBold(U"1. アプリ単体対戦モード (自動配牌)").draw(20, Vec2(midPanel.x + 16, midPanel.y + 14), ColorF(0.45, 0.86, 1.0));
+
+            if (act.size() <= 1) {
+                RectF winBox(midPanel.x + 14, midPanel.y + 62, midPanel.w - 28, 130);
+                winBox.rounded(10).draw(ColorF(0.18, 0.26, 0.20));
+                winBox.rounded(10).drawFrame(2.0, 0, ColorF(0.98, 0.82, 0.34));
+                String champ = (act.size() == 1) ? players[act[0]].display_name(act[0]) : U"なし";
+                fontTitle(U"優勝: " + champ + U" ！").drawAt(28, Vec2(winBox.centerX(), winBox.y + 46), ColorF(0.98, 0.86, 0.36));
+                fontReg(U"全員のライフと山札をリセットして新しいゲームを始められます。")
+                    .drawAt(14, Vec2(winBox.centerX(), winBox.y + 92), ColorF(0.84, 0.90, 0.95));
+
+                if (draw_button(RectF(midPanel.x + 14, midPanel.y + 210, midPanel.w - 28, 54), fontBold,
+                                U"新しいゲームを開始 (ライフ回復＆山札リセット)",
+                                ColorF(0.18, 0.56, 0.42), ColorF(0.24, 0.68, 0.52), ColorF(Palette::White), true, 17)) {
+                    for (auto& p : players) { p.lives = 3; p.card = std::nullopt; p.revealed_card = std::nullopt; }
+                    deck.reset();
+                    opponent_tracker.reset();
+                    round_number = 1;
+                    set_status(U"新しいゲームを準備しました。「ラウンド開始」で自動配牌されます。");
+                }
+            } else {
+                RectF infoBox(midPanel.x + 14, midPanel.y + 56, midPanel.w - 28, 146);
+                infoBox.rounded(9).draw(ColorF(0.16, 0.20, 0.27));
+                infoBox.rounded(9).drawFrame(1.2, 0, ColorF(0.32, 0.52, 0.72));
+                fontReg(U"カードを山札から自動配布して、アプリだけで対戦できます。").draw(15, Vec2(infoBox.x + 14, infoBox.y + 14), ColorF(Palette::White));
+                fontSmall(U"・参加中: " + Format(act.size()) + U"人 / 残り山札: " + Format(deck.total()) + U"枚\n"
+                          U"・1人対戦時: あなたのカードは「非公開」、AIのカードが表示されます。\n"
+                          U"・全員AI時: 全員のカードが見える観戦モードになります。\n"
+                          U"・コヨーテ後は自動で答え合わせ＆「?」追加引きまで処理します。")
+                    .draw(13, Vec2(infoBox.x + 14, infoBox.y + 46), ColorF(0.78, 0.84, 0.92));
+
+                bool startClick = draw_button(RectF(midPanel.x + 14, midPanel.y + 220, midPanel.w - 28, 60), fontBold,
+                                              U"カードを自動配分してラウンド開始！ (Enter)",
+                                              ColorF(0.16, 0.58, 0.36), ColorF(0.20, 0.70, 0.44), ColorF(Palette::White), true, 19);
+                if ((startClick || KeyEnter.down()) && !any_name_editing()) {
+                    start_round();
+                }
+
+                if (draw_button(RectF(midPanel.x + 14, midPanel.y + 296, 214, 38), fontSmall,
+                                auto_confirm_ai ? U"AI自動進行: ON" : U"AI自動進行: OFF",
+                                auto_confirm_ai ? ColorF(0.20, 0.50, 0.36) : ColorF(0.24, 0.28, 0.36),
+                                ColorF(0.30, 0.58, 0.46), ColorF(Palette::White), true, 14)) {
+                    auto_confirm_ai = !auto_confirm_ai;
+                }
+                if (draw_button(RectF(midPanel.x + 238, midPanel.y + 296, 218, 38), fontSmall,
+                                U"リアル対戦モードへ戻す",
+                                ColorF(0.30, 0.26, 0.36), ColorF(0.40, 0.34, 0.48), ColorF(Palette::White), true, 14)) {
+                    solo_app_mode = false;
+                    show_ai_thinking = true;
+                    if (!solo_app_mode) {
+                        select_next_unassigned_human();
+                        setup_card_input.active = true;
+                    } else {
+                        setup_card_input.active = false;
+                    }
+                    set_status(U"リアル対戦アシストモード (デフォルト) に戻しました。");
+                }
+            }
+        }
+        else if (phase == Phase::Setup) {
             // Ensure selected_player_idx points to a valid active human if any exists
             if (selected_player_idx < 0 || selected_player_idx >= static_cast<int>(players.size())
                 || players[selected_player_idx].is_ai || players[selected_player_idx].lives <= 0) {
@@ -1127,16 +1309,22 @@ void Main() {
                     } else {
                         set_status(U"Round " + Format(round_number) + U": 使用カードを山札から除外しました (残り " + Format(deck.total()) + U"枚)。");
                     }
-                    select_next_unassigned_human();
-                    setup_card_input.active = true;
+                    if (!solo_app_mode) {
+                        select_next_unassigned_human();
+                        setup_card_input.active = true;
+                    } else {
+                        setup_card_input.active = false;
+                    }
                 }
 
-                if (draw_button(RectF(midPanel.x + 14, midPanel.y + 422, 220, 36), fontSmall, U"AIカード入力をやり直す",
-                                ColorF(0.28, 0.28, 0.36), ColorF(0.38, 0.38, 0.48), ColorF(Palette::White), true, 13)) {
-                    for (auto& p : players) p.revealed_card = std::nullopt;
-                    revealed_quest_card = std::nullopt;
-                    reveal_input.clear();
-                    reveal_input.active = true;
+                if (!solo_app_mode) {
+                    if (draw_button(RectF(midPanel.x + 14, midPanel.y + 422, 220, 36), fontSmall, U"AIカード入力をやり直す",
+                                    ColorF(0.28, 0.28, 0.36), ColorF(0.38, 0.38, 0.48), ColorF(Palette::White), true, 13)) {
+                        for (auto& p : players) p.revealed_card = std::nullopt;
+                        revealed_quest_card = std::nullopt;
+                        reveal_input.clear();
+                        reveal_input.active = true;
+                    }
                 }
             }
         }
