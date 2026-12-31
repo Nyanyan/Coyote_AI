@@ -125,6 +125,35 @@ Player make_player(const String& name, bool is_ai) {
     return p;
 }
 
+String json_escape(const String& s) {
+    String out;
+    out.reserve(s.size() + 8);
+    for (char32 ch : s) {
+        if (ch == U'"') out += U"\\\"";
+        else if (ch == U'\\') out += U"\\\\";
+        else if (ch == U'\n') out += U"\\n";
+        else if (ch == U'\r') out += U"\\r";
+        else if (ch == U'\t') out += U"\\t";
+        else out.push_back(ch);
+    }
+    return out;
+}
+
+struct TurnLogEntry {
+    int player_idx = 0;
+    String player_name;
+    bool is_ai = false;
+    bool is_coyote = false;
+    int bid = 0;
+    int prev_bid = 0;
+    bool has_ai_diag = false;
+    double expected_total = 0.0;
+    double coyote_win_prob = 0.0;
+    std::vector<std::pair<String, double>> top_self_posterior;
+    std::vector<BidCandidate> top_candidates;
+    std::vector<std::pair<String, std::array<double, NUM_ARCHETYPES>>> opp_arch_weights;
+};
+
 } // namespace
 
 void Main() {
@@ -160,9 +189,14 @@ void Main() {
     int last_bidder_idx = -1;
     int challenger_idx = -1;
     std::vector<BidEvent> bid_history;
+    std::vector<TurnLogEntry> round_turn_logs;
     AIAnalysis latest_ai;
     OpponentTracker opponent_tracker;
     DeckState deck_before_round;
+
+    const FilePath log_dir = FileSystem::ParentPath(FileSystem::ModulePath()) + U"logs/";
+    const FilePath log_path = log_dir + U"match_log.jsonl";
+    FileSystem::CreateDirectories(log_dir);
 
     // Reveal state
     std::optional<CardType> revealed_quest_card;
@@ -347,6 +381,37 @@ void Main() {
     };
 
     auto apply_bid_or_coyote = [&](int pid, bool is_coyote, int bid_val) {
+        {
+            TurnLogEntry tle;
+            tle.player_idx = pid;
+            tle.player_name = players[pid].display_name(pid);
+            tle.is_ai = players[pid].is_ai;
+            tle.is_coyote = is_coyote;
+            tle.bid = is_coyote ? current_bid : bid_val;
+            tle.prev_bid = current_bid;
+            if (players[pid].is_ai && latest_ai.valid) {
+                tle.has_ai_diag = true;
+                tle.expected_total = latest_ai.expected_total;
+                tle.coyote_win_prob = latest_ai.coyote_win_prob;
+                std::vector<std::pair<int, double>> cp;
+                for (int c = 0; c < NUM_CARD_TYPES; ++c) {
+                    if (latest_ai.self_card_posterior[c] > 0.001) cp.push_back({ c, latest_ai.self_card_posterior[c] });
+                }
+                std::sort(cp.begin(), cp.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                for (size_t k = 0; k < std::min<size_t>(5, cp.size()); ++k) {
+                    tle.top_self_posterior.push_back({ card_label_u32(static_cast<CardType>(cp[k].first)), cp[k].second });
+                }
+                for (size_t k = 0; k < std::min<size_t>(5, latest_ai.candidates.size()); ++k) {
+                    tle.top_candidates.push_back(latest_ai.candidates[k]);
+                }
+                for (int i = 0; i < static_cast<int>(players.size()); ++i) {
+                    if (i != pid && players[i].lives > 0) {
+                        tle.opp_arch_weights.push_back({ players[i].display_name(i), opponent_tracker.get_weights(i) });
+                    }
+                }
+            }
+            round_turn_logs.push_back(std::move(tle));
+        }
         if (is_coyote) {
             bid_history.push_back({ pid, true, current_bid });
             players[pid].called_coyote = true;
@@ -459,6 +524,7 @@ void Main() {
         last_bidder_idx = -1;
         challenger_idx = -1;
         bid_history.clear();
+        round_turn_logs.clear();
         for (auto& p : players) {
             p.name_edit.active = false;
             p.last_bid = std::nullopt;
@@ -479,6 +545,7 @@ void Main() {
     auto undo_last_bid = [&]() {
         if (bid_history.empty()) return;
         bid_history.pop_back();
+        if (!round_turn_logs.empty()) round_turn_logs.pop_back();
         current_bid = 0;
         last_bidder_idx = -1;
         for (auto& p : players) {
@@ -1259,6 +1326,103 @@ void Main() {
                                                 U"結果を確定して次のラウンドへ (Enter)",
                                                 ColorF(0.16, 0.58, 0.36), ColorF(0.20, 0.70, 0.44), ColorF(Palette::White), true, 19);
                 if (confirmRound || KeyEnter.down()) {
+                    // Append structured round log to logs/match_log.jsonl for post-game analysis
+                    {
+                        FileSystem::CreateDirectories(log_dir);
+                        TextWriter writer{ log_path, OpenMode::Append };
+                        if (writer) {
+                            String ts = DateTime::Now().format(U"yyyy-MM-dd HH:mm:ss");
+                            String modeStr = solo_app_mode ? U"app_solo" : U"tabletop";
+                            String styleStr = (ai_style == AIStyle::Conservative) ? U"Conservative"
+                                            : (ai_style == AIStyle::Balanced)     ? U"Balanced" : U"Aggressive";
+                            String j = U"{";
+                            j += U"\"timestamp\":\"" + ts + U"\"";
+                            j += U",\"mode\":\"" + modeStr + U"\"";
+                            j += U",\"round\":" + Format(round_number);
+                            j += U",\"ai_style\":\"" + styleStr + U"\"";
+                            j += U",\"deck_before_total\":" + Format(deck_before_round.total());
+                            j += U",\"deck_before\":{";
+                            for (int c = 0; c < NUM_CARD_TYPES; ++c) {
+                                if (c > 0) j += U",";
+                                j += U"\"" + card_label_u32(static_cast<CardType>(c)) + U"\":" + Format(deck_before_round.counts[c]);
+                            }
+                            j += U"},\"players\":[";
+                            bool firstP = true;
+                            for (int i = 0; i < static_cast<int>(players.size()); ++i) {
+                                if (players[i].lives <= 0) continue;
+                                if (!firstP) j += U",";
+                                firstP = false;
+                                std::optional<CardType> cc = players[i].is_ai ? players[i].revealed_card : players[i].card;
+                                String cStr = cc.has_value() ? card_label_u32(*cc) : U"";
+                                int lAfter = players[i].lives - ((i == loserIdx && players[i].lives > 0) ? 1 : 0);
+                                j += U"{\"idx\":" + Format(i)
+                                   + U",\"name\":\"" + json_escape(players[i].display_name(i)) + U"\""
+                                   + U",\"is_ai\":" + (players[i].is_ai ? U"true" : U"false")
+                                   + U",\"lives_before\":" + Format(players[i].lives)
+                                   + U",\"lives_after\":" + Format(lAfter)
+                                   + U",\"card\":\"" + cStr + U"\"}";
+                            }
+                            j += U"],\"turns\":[";
+                            for (size_t t = 0; t < round_turn_logs.size(); ++t) {
+                                const auto& tl = round_turn_logs[t];
+                                if (t > 0) j += U",";
+                                j += U"{\"step\":" + Format(t + 1)
+                                   + U",\"player_idx\":" + Format(tl.player_idx)
+                                   + U",\"name\":\"" + json_escape(tl.player_name) + U"\""
+                                   + U",\"is_ai\":" + (tl.is_ai ? U"true" : U"false")
+                                   + U",\"prev_bid\":" + Format(tl.prev_bid)
+                                   + U",\"action\":\"" + (tl.is_coyote ? U"coyote" : Format(tl.bid)) + U"\"";
+                                if (tl.has_ai_diag) {
+                                    j += U",\"expected_total\":" + Format(Math::Round(tl.expected_total * 100.0) / 100.0)
+                                       + U",\"coyote_win_prob\":" + Format(Math::Round(tl.coyote_win_prob * 10000.0) / 10000.0);
+                                    j += U",\"self_posterior\":[";
+                                    for (size_t k = 0; k < tl.top_self_posterior.size(); ++k) {
+                                        if (k > 0) j += U",";
+                                        j += U"[\"" + tl.top_self_posterior[k].first + U"\"," + Format(Math::Round(tl.top_self_posterior[k].second * 10000.0) / 10000.0) + U"]";
+                                    }
+                                    j += U"],\"candidates\":[";
+                                    for (size_t k = 0; k < tl.top_candidates.size(); ++k) {
+                                        const auto& cd = tl.top_candidates[k];
+                                        if (k > 0) j += U",";
+                                        j += U"{\"act\":\"" + (cd.is_coyote ? U"coyote" : Format(cd.bid)) + U"\""
+                                           + U",\"score\":" + Format(Math::Round(cd.score * 10000.0) / 10000.0)
+                                           + U",\"surv\":" + Format(Math::Round(cd.survival_prob * 10000.0) / 10000.0)
+                                           + U",\"safe\":" + Format(Math::Round(cd.safe_prob * 10000.0) / 10000.0)
+                                           + U",\"next_call\":" + Format(Math::Round(cd.next_call_prob * 10000.0) / 10000.0) + U"}";
+                                    }
+                                    j += U"],\"opp_arch\":{";
+                                    for (size_t k = 0; k < tl.opp_arch_weights.size(); ++k) {
+                                        if (k > 0) j += U",";
+                                        j += U"\"" + json_escape(tl.opp_arch_weights[k].first) + U"\":[";
+                                        for (int m = 0; m < NUM_ARCHETYPES; ++m) {
+                                            if (m > 0) j += U",";
+                                            j += Format(Math::Round(tl.opp_arch_weights[k].second[m] * 1000.0) / 1000.0);
+                                        }
+                                        j += U"]";
+                                    }
+                                    j += U"}";
+                                }
+                                j += U"}";
+                            }
+                            j += U"],\"quest_drawn\":";
+                            if (revealed_quest_card.has_value()) j += U"\"" + card_label_u32(*revealed_quest_card) + U"\"";
+                            else j += U"null";
+                            j += U",\"base_sum\":" + Format(br.base_sum)
+                               + U",\"has_max0\":" + (br.has_max0 ? U"true" : U"false")
+                               + U",\"has_x2\":" + (br.has_x2 ? U"true" : U"false")
+                               + U",\"final_total\":" + Format(br.final_total)
+                               + U",\"final_bid\":" + Format(current_bid)
+                               + U",\"challenger\":\"" + json_escape(chalName) + U"\""
+                               + U",\"last_bidder\":\"" + json_escape(bidName) + U"\""
+                               + U",\"challenger_wins\":" + (challengerWins ? U"true" : U"false")
+                               + U",\"winner\":\"" + json_escape(players[winnerIdx].display_name(winnerIdx)) + U"\""
+                               + U",\"loser\":\"" + json_escape(players[loserIdx].display_name(loserIdx)) + U"\""
+                               + U",\"loser_is_ai\":" + (players[loserIdx].is_ai ? U"true" : U"false")
+                               + U"}";
+                            writer.writeln(j);
+                        }
+                    }
+
                     // Learn opponents' persistent styles from this round (using table cards BEFORE '?' draw)
                     {
                         std::vector<int> act_ids;
