@@ -148,7 +148,6 @@ void Main() {
 
     Phase phase = Phase::Setup;
     int round_number = 1;
-    int start_player_idx = 0;
     int selected_player_idx = 1; // Selected human player in Setup
     AIStyle ai_style = AIStyle::Balanced;
     bool show_ai_thinking = true;
@@ -353,12 +352,9 @@ void Main() {
             set_status(U"参加中の全人間プレイヤーにカードを設定してください (2人以上必要)。", true);
             return;
         }
-        if (start_player_idx < 0 || start_player_idx >= static_cast<int>(players.size()) || players[start_player_idx].lives <= 0) {
-            auto act = get_active_indices();
-            if (!act.empty()) start_player_idx = act[0];
-        }
+        auto act = get_active_indices();
         phase = Phase::Bidding;
-        current_turn_idx = start_player_idx;
+        current_turn_idx = act.empty() ? 0 : act[0];
         current_bid = 0;
         last_bidder_idx = -1;
         challenger_idx = -1;
@@ -398,7 +394,8 @@ void Main() {
             }
         }
         if (bid_history.empty()) {
-            current_turn_idx = start_player_idx;
+            auto act = get_active_indices();
+            current_turn_idx = act.empty() ? 0 : act[0];
         } else {
             current_turn_idx = find_next_active(bid_history.back().player_idx);
         }
@@ -479,7 +476,6 @@ void Main() {
                         ColorF(0.38, 0.22, 0.24), ColorF(0.50, 0.28, 0.30), ColorF(Palette::White),
                         canEditPlayers && players.size() > 2, 13)) {
             players.pop_back();
-            if (start_player_idx >= static_cast<int>(players.size())) start_player_idx = 0;
             if (selected_player_idx >= static_cast<int>(players.size())) select_next_unassigned_human();
             set_status(U"プレイヤー人数を " + Format(players.size()) + U"人 に変更しました。");
         }
@@ -554,7 +550,6 @@ void Main() {
                 }
             } else {
                 String dispName = p.display_name(i);
-                if (start_player_idx == i) dispName = U"★" + dispName;
                 fontReg(dispName).draw(16, Vec2(row.x + 64, row.y + 8), alive ? ColorF(Palette::White) : ColorF(0.45, 0.48, 0.52));
             }
 
@@ -575,16 +570,24 @@ void Main() {
                 p.lives++;
             }
 
-            if (phase == Phase::Setup && alive) {
-                bool isStarter = (start_player_idx == i);
-                if (draw_button(RectF(row.x + 132, row.y + rowH - 25, 48, 20), fontSmall,
-                                isStarter ? U"★先手" : U"先手に",
-                                isStarter ? ColorF(0.70, 0.52, 0.14) : ColorF(0.22, 0.25, 0.32),
-                                ColorF(0.82, 0.62, 0.20), ColorF(Palette::White), true, 11)) {
-                    start_player_idx = i;
+            if (phase == Phase::Setup) {
+                bool swapped = false;
+                if (draw_button(RectF(row.x + 132, row.y + rowH - 25, 24, 20), fontSmall, U"↑",
+                                ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i > 0, 12)) {
+                    std::swap(players[i], players[i - 1]);
+                    if (selected_player_idx == i) selected_player_idx = i - 1;
+                    else if (selected_player_idx == i - 1) selected_player_idx = i;
+                    swapped = true;
                 }
-                if (!p.is_ai) {
-                    if (draw_button(RectF(row.x + 185, row.y + rowH - 25, 58, 20), fontSmall,
+                if (!swapped && draw_button(RectF(row.x + 159, row.y + rowH - 25, 24, 20), fontSmall, U"↓",
+                                ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i + 1 < static_cast<int>(players.size()), 12)) {
+                    std::swap(players[i], players[i + 1]);
+                    if (selected_player_idx == i) selected_player_idx = i + 1;
+                    else if (selected_player_idx == i + 1) selected_player_idx = i;
+                    swapped = true;
+                }
+                if (!swapped && alive && !p.is_ai) {
+                    if (draw_button(RectF(row.x + 188, row.y + rowH - 25, 62, 20), fontSmall,
                                     isSelected ? U"入力中" : U"カード選択",
                                     isSelected ? ColorF(0.22, 0.54, 0.78) : ColorF(0.22, 0.25, 0.32),
                                     ColorF(0.30, 0.62, 0.88), ColorF(Palette::White), true, 11)) {
@@ -995,10 +998,14 @@ void Main() {
                     if (loserIdx >= 0 && players[loserIdx].lives > 0) {
                         players[loserIdx].lives--;
                     }
+                    int nextStarter = -1;
                     if (loserIdx >= 0 && players[loserIdx].lives > 0) {
-                        start_player_idx = loserIdx;
+                        nextStarter = loserIdx;
                     } else if (winnerIdx >= 0 && players[winnerIdx].lives > 0) {
-                        start_player_idx = winnerIdx;
+                        nextStarter = winnerIdx;
+                    }
+                    if (nextStarter > 0 && nextStarter < static_cast<int>(players.size())) {
+                        std::rotate(players.begin(), players.begin() + nextStarter, players.end());
                     }
                     for (auto& p : players) {
                         p.card = std::nullopt;
