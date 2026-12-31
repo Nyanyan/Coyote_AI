@@ -44,8 +44,9 @@ struct AIAnalysis {
 // Opponent archetypes for normalized generative action likelihood & cross-round learning
 // 0..6: Level-0 archetypes (deck-only subjective distribution)
 // 7:    Level-1 Bayesian archetype (updates own-card belief from prior bids & AI's bid)
-constexpr int NUM_ARCHETYPES = 8;
+constexpr int NUM_ARCHETYPES = 9;
 constexpr int ARCH_LEVEL1_IDX = 7;
+constexpr int ARCH_HONEST_JUMPER_IDX = 8;
 
 struct ArchetypeParams {
     double call_thresh;   // F(bid) threshold where opponent calls Coyote 50% of the time
@@ -77,7 +78,9 @@ constexpr std::array<ArchetypeParams, NUM_ARCHETYPES> ARCHETYPES = {{
     // 6: Minimal-Opener Strategic (opens at 1..2, sharp caller, occasional +2 parity jumps)
     { 0.48, 0.070, 0.78, 0.15, 0.05, 0.02, 0.04, 1.5, 0.04, 0.10, false },
     // 7: Level-1 Bayesian Sharp (updates own card belief from bids, low opener, sharp caller)
-    { 0.48, 0.070, 0.80, 0.14, 0.04, 0.02, 0.10, 2.2, 0.04, 0.14, true  },
+    { 0.48, 0.070, 0.80, 0.14, 0.04, 0.02, 0.10, 2.2, 0.04, 0.13, true  },
+    // 8: Honest-Jumper (sharp caller, jumps +2..+12 when new bid is very safe)
+    { 0.48, 0.075, 0.50, 0.16, 0.12, 0.08, 0.45, 3.0, 0.03, 0.08, false },
 }};
 
 namespace detail {
@@ -308,6 +311,13 @@ inline double archetype_action_prob(
 
     int delta = bid - prev_bid;
     if (delta <= 0) return 1e-6;
+    if (arch_idx == ARCH_HONEST_JUMPER_IDX) {
+        double p_safe_new = p_dist.prob_ge(bid);
+        double g = (delta == 1) ? ap.p_plus1
+                 : (0.14 * std::exp(-0.14 * (delta - 2)) * (0.02 + 0.98 * p_safe_new * p_safe_new));
+        double p_raise = (1.0 - q_call) * g;
+        return (1.0 - ap.lapse) * p_raise + ap.lapse * (0.05 * std::exp(-0.30 * (delta - 1)));
+    }
     double g = 0.0;
     if (delta == 1) g = ap.p_plus1;
     else if (delta == 2) g = ap.p_plus2;
@@ -1290,10 +1300,12 @@ inline AIAnalysis analyze_and_decide(
 
         double p_safe_overall = combined_dist.prob_ge(b);
         double tie_break = -0.00015 * static_cast<double>(b - min_bid);
+        double open_risk_pen = (current_bid == 0 && b > 1 && p_safe_overall < 0.55)
+            ? (-0.025 * (0.55 - p_safe_overall)) : 0.0;
         BidCandidate cand;
         cand.is_coyote = false;
         cand.bid = b;
-        cand.score = eq + tie_break;
+        cand.score = eq + tie_break + open_risk_pen;
         cand.survival_prob = std::clamp(surv_est, 0.0, 1.0);
         cand.safe_prob = p_safe_overall;
         cand.next_call_prob = std::clamp(next_call_p, 0.0, 1.0);
