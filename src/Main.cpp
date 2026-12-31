@@ -160,6 +160,8 @@ void Main() {
     int challenger_idx = -1;
     std::vector<BidEvent> bid_history;
     AIAnalysis latest_ai;
+    OpponentTracker opponent_tracker;
+    DeckState deck_before_round;
 
     // Reveal state
     std::optional<CardType> revealed_quest_card;
@@ -294,8 +296,11 @@ void Main() {
         }
         if (ai_active_pos < 0) return;
 
+        std::vector<int> act_lives;
+        act_lives.reserve(act.size());
+        for (int pid : act) act_lives.push_back(players[pid].lives);
         DeckState rem = get_deck_after_assigned();
-        latest_ai = analyze_and_decide(act, ai_active_pos, vis, rem, bid_history, current_bid, ai_style);
+        latest_ai = analyze_and_decide(act, ai_active_pos, vis, rem, bid_history, current_bid, ai_style, act_lives, &opponent_tracker);
     };
 
     auto apply_bid_or_coyote = [&](int pid, bool is_coyote, int bid_val) {
@@ -353,6 +358,7 @@ void Main() {
             return;
         }
         auto act = get_active_indices();
+        deck_before_round = deck;
         phase = Phase::Bidding;
         current_turn_idx = act.empty() ? 0 : act[0];
         current_bid = 0;
@@ -489,7 +495,8 @@ void Main() {
         if (draw_button(RectF(leftPanel.x + 294, leftPanel.y + 10, 98, 28), fontSmall, U"ライフ全回復",
                         ColorF(0.24, 0.28, 0.38), ColorF(0.32, 0.38, 0.50), ColorF(Palette::White), canEditPlayers, 12)) {
             for (auto& p : players) p.lives = 3;
-            set_status(U"全員のライフを 3 にリセットしました。");
+            opponent_tracker.reset();
+            set_status(U"全員のライフとAIの相手学習履歴をリセットしました。");
         }
 
         const double rowStartY = leftPanel.y + 48;
@@ -574,14 +581,14 @@ void Main() {
                 bool swapped = false;
                 if (draw_button(RectF(row.x + 132, row.y + rowH - 25, 24, 20), fontSmall, U"↑",
                                 ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i > 0, 12)) {
-                    std::swap(players[i], players[i - 1]);
+                    std::swap(players[i], players[i - 1]); opponent_tracker.swap_ids(i, i - 1);
                     if (selected_player_idx == i) selected_player_idx = i - 1;
                     else if (selected_player_idx == i - 1) selected_player_idx = i;
                     swapped = true;
                 }
                 if (!swapped && draw_button(RectF(row.x + 159, row.y + rowH - 25, 24, 20), fontSmall, U"↓",
                                 ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i + 1 < static_cast<int>(players.size()), 12)) {
-                    std::swap(players[i], players[i + 1]);
+                    std::swap(players[i], players[i + 1]); opponent_tracker.swap_ids(i, i + 1);
                     if (selected_player_idx == i) selected_player_idx = i + 1;
                     else if (selected_player_idx == i + 1) selected_player_idx = i;
                     swapped = true;
@@ -992,6 +999,22 @@ void Main() {
                                                 U"結果を確定して次のラウンドへ (Enter)",
                                                 ColorF(0.16, 0.58, 0.36), ColorF(0.20, 0.70, 0.44), ColorF(Palette::White), true, 19);
                 if (confirmRound || KeyEnter.down()) {
+                    // Learn opponents' persistent styles from this round (using table cards BEFORE '?' draw)
+                    {
+                        std::vector<int> act_ids;
+                        std::vector<CardType> table_cards;
+                        for (int i = 0; i < static_cast<int>(players.size()); ++i) {
+                            if (players[i].lives <= 0) continue;
+                            std::optional<CardType> c = players[i].is_ai ? players[i].revealed_card : players[i].card;
+                            if (c.has_value()) {
+                                act_ids.push_back(i);
+                                table_cards.push_back(*c);
+                            }
+                        }
+                        if (act_ids.size() >= 2 && act_ids.size() == table_cards.size()) {
+                            opponent_tracker.observe_round_end(act_ids, table_cards, deck_before_round, bid_history);
+                        }
+                    }
                     for (CardType c : allCards) {
                         deck.take(c);
                     }
@@ -1005,7 +1028,7 @@ void Main() {
                         nextStarter = winnerIdx;
                     }
                     if (nextStarter > 0 && nextStarter < static_cast<int>(players.size())) {
-                        std::rotate(players.begin(), players.begin() + nextStarter, players.end());
+                        std::rotate(players.begin(), players.begin() + nextStarter, players.end()); opponent_tracker.rotate_ids(static_cast<int>(players.size()), nextStarter);
                     }
                     for (auto& p : players) {
                         p.card = std::nullopt;
