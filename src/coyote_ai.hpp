@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "coyote_core.hpp"
 #include <cmath>
@@ -299,7 +299,8 @@ inline double archetype_action_prob(
         double z = std::max(1.5, 2.5066 * ap.open_sigma * (0.5 + 0.5 * std::erf((target - 0.5) / (1.4142 * ap.open_sigma))));
         double p_model = std::clamp(raw / z, 0.0, 1.0);
         double p_safe = p_dist.prob_ge(bid);
-        p_model *= (0.15 + 0.85 * p_safe);
+        if (arch_idx == 5) p_model *= (0.65 + 0.35 * p_safe);
+        else p_model *= (0.15 + 0.85 * p_safe);
         return (1.0 - ap.lapse) * p_model + ap.lapse * 0.04;
     }
 
@@ -313,8 +314,10 @@ inline double archetype_action_prob(
     if (delta <= 0) return 1e-6;
     if (arch_idx == ARCH_HONEST_JUMPER_IDX) {
         double p_safe_new = p_dist.prob_ge(bid);
-        double g = (delta == 1) ? ap.p_plus1
-                 : (0.14 * std::exp(-0.14 * (delta - 2)) * (0.02 + 0.98 * p_safe_new * p_safe_new));
+        double g = 0.0;
+        if (delta == 1) g = ap.p_plus1;
+        else if (delta <= 3) g = (delta == 2 ? 0.14 : 0.10) * (0.12 + 0.88 * p_safe_new);
+        else g = 0.14 * std::exp(-0.14 * (delta - 2)) * (0.03 + 0.97 * p_safe_new * p_safe_new);
         double p_raise = (1.0 - q_call) * g;
         return (1.0 - ap.lapse) * p_raise + ap.lapse * (0.05 * std::exp(-0.30 * (delta - 1)));
     }
@@ -327,7 +330,8 @@ inline double archetype_action_prob(
 
     if (delta >= 2) {
         double p_safe_new = p_dist.prob_ge(bid);
-        g *= (0.20 + 0.80 * p_safe_new);
+        if (arch_idx == 5) g *= (0.65 + 0.35 * p_safe_new);
+        else g *= (0.20 + 0.80 * p_safe_new);
     }
 
     double p_raise = (1.0 - q_call) * g;
@@ -800,6 +804,10 @@ inline AIAnalysis analyze_and_decide(
         opp_l1_dirty[p] = false;
     }
 
+    bool visible_x2 = false;
+    for (CardType ct : other_cards) {
+        if (ct == CardType::CX2) { visible_x2 = true; break; }
+    }
     std::array<double, NUM_CARD_TYPES> posterior{};
     double sum_post = 0.0;
     for (int c = 0; c < NUM_CARD_TYPES; ++c) {
@@ -811,7 +819,9 @@ inline AIAnalysis analyze_and_decide(
             for (int m = 0; m < NUM_ARCHETYPES; ++m) {
                 mix += arch_rho[p][m] * opp_like[p][m][c];
             }
-            w *= std::max(mix, 1e-9);
+            double like_term = std::max(mix, 1e-9);
+            if (visible_x2) like_term = std::pow(like_term, 0.80);
+            w *= like_term;
         }
         posterior[c] = w;
         sum_post += w;
@@ -1152,7 +1162,7 @@ inline AIAnalysis analyze_and_decide(
     }
 
     // Fast precomputed table of table values for next_pos Level-1 root signaling (zero re-evaluation inside b loop!)
-    bool use_root_l1_signal = opp_has_dist[next_pos] && (opp_arch_post[next_pos][ARCH_LEVEL1_IDX] > 0.04);
+    bool use_root_l1_signal = (n_active >= 3) && opp_has_dist[next_pos] && (opp_arch_post[next_pos][ARCH_LEVEL1_IDX] > 0.04);
     std::vector<CardType> next_ai_seen_buf;
     std::array<std::array<int, NUM_CARD_TYPES>, NUM_CARD_TYPES> next_cu_val{};
     bool next_base_has_quest = false;
@@ -1300,12 +1310,14 @@ inline AIAnalysis analyze_and_decide(
 
         double p_safe_overall = combined_dist.prob_ge(b);
         double tie_break = -0.00015 * static_cast<double>(b - min_bid);
-        double open_risk_pen = (current_bid == 0 && b > 1 && p_safe_overall < 0.55)
-            ? (-0.025 * (0.55 - p_safe_overall)) : 0.0;
+        double open_risk_pen = (current_bid == 0 && b > 1 && p_safe_overall < 0.62)
+            ? (-0.030 * (0.62 - p_safe_overall)) : 0.0;
+        double mp_jump_pen = (n_active >= 3 && current_bid > 0 && b > min_bid && p_safe_overall < 0.70)
+            ? (-0.018 * (0.70 - p_safe_overall)) : 0.0;
         BidCandidate cand;
         cand.is_coyote = false;
         cand.bid = b;
-        cand.score = eq + tie_break + open_risk_pen;
+        cand.score = eq + tie_break + open_risk_pen + mp_jump_pen;
         cand.survival_prob = std::clamp(surv_est, 0.0, 1.0);
         cand.safe_prob = p_safe_overall;
         cand.next_call_prob = std::clamp(next_call_p, 0.0, 1.0);
