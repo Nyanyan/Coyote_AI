@@ -240,6 +240,14 @@ void Main() {
         selected_player_idx = -1;
     };
 
+    auto select_human_for_card = [&](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(players.size())) return;
+        if (players[idx].is_ai || players[idx].lives <= 0) return;
+        selected_player_idx = idx;
+        for (auto& pl : players) pl.name_edit.active = false;
+        setup_card_input.active = true;
+    };
+
     auto all_active_humans_have_cards = [&]() -> bool {
         int active_count = 0;
         for (const auto& p : players) {
@@ -490,6 +498,10 @@ void Main() {
                         canEditPlayers && players.size() < 10, 13)) {
             int num = static_cast<int>(players.size());
             players.push_back(make_player(U"Player " + Format(num), false));
+            if (selected_player_idx < 0 || selected_player_idx >= static_cast<int>(players.size())
+                || players[selected_player_idx].is_ai || players[selected_player_idx].lives <= 0) {
+                selected_player_idx = static_cast<int>(players.size()) - 1;
+            }
             set_status(U"プレイヤー人数を " + Format(players.size()) + U"人 に変更しました。");
         }
         if (draw_button(RectF(leftPanel.x + 294, leftPanel.y + 10, 98, 28), fontSmall, U"ライフ全回復",
@@ -542,51 +554,60 @@ void Main() {
             }
 
             // Player name: editable TextBox in Setup, static label in Bidding/Reveal
+            RectF nameBoxRect(row.x + 62, row.y + 5, 148, 36);
             if (phase == Phase::Setup) {
                 const bool nameWasActive = p.name_edit.active;
                 const bool imeEmpty = TextInput::GetEditingText().isEmpty();
-                SimpleGUI::TextBox(p.name_edit, Vec2(row.x + 62, row.y + 5), 148, 14);
+                SimpleGUI::TextBox(p.name_edit, nameBoxRect.pos, nameBoxRect.w, 14);
                 if (nameWasActive && imeEmpty && KeyEnter.down()) {
                     p.name_edit.active = false;
-                }
-                // Clicking this player's card area or bottom half selects them for card assignment
-                if (alive && !p.is_ai && row.leftClicked() && !roleBtn.mouseOver()
-                    && Cursor::PosF().y > row.y + 38 && Cursor::PosF().x < row.x + 170) {
-                    selected_player_idx = i;
-                    setup_card_input.active = true;
                 }
             } else {
                 String dispName = p.display_name(i);
                 fontReg(dispName).draw(16, Vec2(row.x + 64, row.y + 8), alive ? ColorF(Palette::White) : ColorF(0.45, 0.48, 0.52));
             }
 
-            // Bottom row: Lives + -/+ + Starter button (or Last Bid)
+            // Bottom row: Lives + -/+ + Order swap / Card Select (or Last Bid)
             String hearts;
             for (int h = 0; h < p.lives; ++h) hearts += U"♥";
             if (p.lives == 0) hearts = U"脱落";
             fontSmall(hearts).draw(13, Vec2(row.x + 10, row.y + rowH - 22),
                                    alive ? ColorF(0.95, 0.42, 0.48) : ColorF(0.55, 0.55, 0.60));
 
-            if (draw_button(RectF(row.x + 82, row.y + rowH - 24, 20, 18), fontSmall, U"-",
+            RectF minusBtn(row.x + 82, row.y + rowH - 24, 20, 18);
+            RectF plusBtn(row.x + 105, row.y + rowH - 24, 20, 18);
+            bool clickedControl = roleBtn.mouseOver() || nameBoxRect.mouseOver() || minusBtn.mouseOver() || plusBtn.mouseOver();
+
+            if (draw_button(minusBtn, fontSmall, U"-",
                             ColorF(0.24, 0.26, 0.32), ColorF(0.36, 0.38, 0.45), ColorF(Palette::White), p.lives > 0, 12)) {
                 p.lives--;
-                if (p.lives == 0) p.card = std::nullopt;
+                if (p.lives == 0) {
+                    p.card = std::nullopt;
+                    if (selected_player_idx == i) select_next_unassigned_human();
+                }
             }
-            if (draw_button(RectF(row.x + 105, row.y + rowH - 24, 20, 18), fontSmall, U"+",
+            if (draw_button(plusBtn, fontSmall, U"+",
                             ColorF(0.24, 0.26, 0.32), ColorF(0.36, 0.38, 0.45), ColorF(Palette::White), p.lives < 5, 12)) {
                 p.lives++;
+                if (!p.is_ai && (selected_player_idx < 0 || selected_player_idx >= static_cast<int>(players.size())
+                    || players[selected_player_idx].is_ai || players[selected_player_idx].lives <= 0)) {
+                    select_human_for_card(i);
+                }
             }
 
             if (phase == Phase::Setup) {
+                RectF upBtn(row.x + 132, row.y + rowH - 25, 24, 20);
+                RectF downBtn(row.x + 159, row.y + rowH - 25, 24, 20);
+                clickedControl = clickedControl || upBtn.mouseOver() || downBtn.mouseOver();
                 bool swapped = false;
-                if (draw_button(RectF(row.x + 132, row.y + rowH - 25, 24, 20), fontSmall, U"↑",
+                if (draw_button(upBtn, fontSmall, U"↑",
                                 ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i > 0, 12)) {
                     std::swap(players[i], players[i - 1]); opponent_tracker.swap_ids(i, i - 1);
                     if (selected_player_idx == i) selected_player_idx = i - 1;
                     else if (selected_player_idx == i - 1) selected_player_idx = i;
                     swapped = true;
                 }
-                if (!swapped && draw_button(RectF(row.x + 159, row.y + rowH - 25, 24, 20), fontSmall, U"↓",
+                if (!swapped && draw_button(downBtn, fontSmall, U"↓",
                                 ColorF(0.24, 0.30, 0.42), ColorF(0.34, 0.42, 0.58), ColorF(Palette::White), i + 1 < static_cast<int>(players.size()), 12)) {
                     std::swap(players[i], players[i + 1]); opponent_tracker.swap_ids(i, i + 1);
                     if (selected_player_idx == i) selected_player_idx = i + 1;
@@ -594,13 +615,16 @@ void Main() {
                     swapped = true;
                 }
                 if (!swapped && alive && !p.is_ai) {
-                    if (draw_button(RectF(row.x + 188, row.y + rowH - 25, 62, 20), fontSmall,
+                    RectF selBtn(row.x + 188, row.y + rowH - 25, 62, 20);
+                    if (draw_button(selBtn, fontSmall,
                                     isSelected ? U"入力中" : U"カード選択",
                                     isSelected ? ColorF(0.22, 0.54, 0.78) : ColorF(0.22, 0.25, 0.32),
                                     ColorF(0.30, 0.62, 0.88), ColorF(Palette::White), true, 11)) {
-                        selected_player_idx = i;
-                        for (auto& pl : players) pl.name_edit.active = false;
-                        setup_card_input.active = true;
+                        select_human_for_card(i);
+                    }
+                    // Clicking anywhere else on this player's row (outside controls) selects them for card input
+                    if (!clickedControl && row.leftClicked()) {
+                        select_human_for_card(i);
                     }
                 }
             } else if (phase != Phase::Setup && p.last_bid.has_value()) {
@@ -625,20 +649,18 @@ void Main() {
                 cardBox.rounded(6).draw(card_color(*p.card));
                 fontBold(card_label_u32(*p.card)).drawAt(17, cardBox.center(), ColorF(Palette::White));
                 if (phase == Phase::Setup && cardBox.leftClicked()) {
-                    selected_player_idx = i;
-                    setup_card_input.active = true;
+                    select_human_for_card(i);
                 }
                 if (phase == Phase::Setup && cardBox.rightClicked()) {
                     p.card = std::nullopt;
+                    select_human_for_card(i);
                 }
             } else {
                 cardBox.rounded(6).draw(ColorF(0.18, 0.20, 0.26));
                 cardBox.rounded(6).drawFrame(1, 0, ColorF(0.40, 0.45, 0.55));
                 fontSmall(U"未設定").drawAt(13, cardBox.center(), ColorF(0.60, 0.64, 0.72));
                 if (phase == Phase::Setup && cardBox.leftClicked()) {
-                    selected_player_idx = i;
-                    for (auto& pl : players) pl.name_edit.active = false;
-                    setup_card_input.active = true;
+                    select_human_for_card(i);
                 }
             }
         }
@@ -686,17 +708,64 @@ void Main() {
         };
 
         if (phase == Phase::Setup) {
-            fontBold(U"1. カード配分設定").draw(20, Vec2(midPanel.x + 16, midPanel.y + 14), ColorF(0.96, 0.80, 0.35));
-            fontSmall(U"各行の[AI/人間]切替・名前編集が可能です (AIカードは非公開)").draw(13, Vec2(midPanel.x + 16, midPanel.y + 44), ColorF(0.74, 0.78, 0.86));
+            // Ensure selected_player_idx points to a valid active human if any exists
+            if (selected_player_idx < 0 || selected_player_idx >= static_cast<int>(players.size())
+                || players[selected_player_idx].is_ai || players[selected_player_idx].lives <= 0) {
+                select_next_unassigned_human();
+            }
+
+            double curY = midPanel.y + 12;
+            fontBold(U"1. カード配分設定").draw(20, Vec2(midPanel.x + 16, curY), ColorF(0.96, 0.80, 0.35));
+            curY += 30;
+
+            // Direct clickable player selector for all active human players
+            std::vector<int> activeHumans;
+            for (int i = 0; i < static_cast<int>(players.size()); ++i) {
+                if (!players[i].is_ai && players[i].lives > 0) activeHumans.push_back(i);
+            }
+            fontSmall(U"入力対象プレイヤーを選択 (AIカードは非公開):").draw(12, Vec2(midPanel.x + 16, curY), ColorF(0.74, 0.78, 0.86));
+            curY += 19;
+
+            if (activeHumans.empty()) {
+                fontSmall(U"※参加中の人間プレイヤーがいません (左パネルで[AI/人間]を切替)").draw(12, Vec2(midPanel.x + 16, curY + 4), ColorF(0.85, 0.75, 0.45));
+                curY += 30;
+            } else {
+                const int pCols = 3;
+                const double pGapX = 8;
+                const double pGapY = 6;
+                const double pBtnW = (midPanel.w - 28 - pGapX * (pCols - 1)) / pCols;
+                const double pBtnH = 29;
+                for (size_t k = 0; k < activeHumans.size(); ++k) {
+                    int pid = activeHumans[k];
+                    int r = static_cast<int>(k) / pCols;
+                    int col = static_cast<int>(k) % pCols;
+                    RectF pBtn(midPanel.x + 14 + col * (pBtnW + pGapX), curY + r * (pBtnH + pGapY), pBtnW, pBtnH);
+                    bool sel = (selected_player_idx == pid);
+                    String cardTag = players[pid].card.has_value() ? (U" [" + card_label_u32(*players[pid].card) + U"]") : U" [未]";
+                    String pLabel = players[pid].display_name(pid) + cardTag;
+                    ColorF bg = sel ? ColorF(0.20, 0.54, 0.82)
+                              : (players[pid].card.has_value() ? ColorF(0.18, 0.34, 0.28) : ColorF(0.20, 0.23, 0.30));
+                    ColorF hov = sel ? ColorF(0.26, 0.64, 0.94)
+                               : (players[pid].card.has_value() ? ColorF(0.24, 0.44, 0.36) : ColorF(0.28, 0.32, 0.42));
+                    if (draw_button(pBtn, fontSmall, pLabel, bg, hov, ColorF(Palette::White), true, 12)) {
+                        select_human_for_card(pid);
+                    }
+                    if (sel) {
+                        pBtn.rounded(7).drawFrame(2.0, 0, ColorF(0.65, 0.90, 1.0));
+                    }
+                }
+                int numRows = (static_cast<int>(activeHumans.size()) + pCols - 1) / pCols;
+                curY += numRows * pBtnH + (numRows - 1) * pGapY + 10;
+            }
 
             String targetName = (selected_player_idx >= 0 && selected_player_idx < static_cast<int>(players.size()) && !players[selected_player_idx].is_ai)
                 ? players[selected_player_idx].display_name(selected_player_idx) : U"(人間なし / 全員AI)";
-            RectF inputCard(midPanel.x + 14, midPanel.y + 72, midPanel.w - 28, 92);
+            RectF inputCard(midPanel.x + 14, curY, midPanel.w - 28, 84);
             inputCard.rounded(8).draw(ColorF(0.17, 0.20, 0.27));
-            fontReg(U"入力対象: " + targetName + U"  (タイプ + Enter)").draw(15, Vec2(inputCard.x + 12, inputCard.y + 10), ColorF(0.55, 0.86, 1.0));
+            fontReg(U"入力対象: " + targetName + U"  (タイプ + Enter)").draw(15, Vec2(inputCard.x + 12, inputCard.y + 8), ColorF(0.55, 0.86, 1.0));
 
-            bool enterCard = draw_textbox_with_enter(setup_card_input, Vec2(inputCard.x + 12, inputCard.y + 42), 240, 12);
-            bool submitTyped = draw_button(RectF(inputCard.x + 262, inputCard.y + 42, 168, 36), fontReg, U"カード設定 (Enter)",
+            bool enterCard = draw_textbox_with_enter(setup_card_input, Vec2(inputCard.x + 12, inputCard.y + 38), 240, 12);
+            bool submitTyped = draw_button(RectF(inputCard.x + 262, inputCard.y + 38, 168, 36), fontReg, U"カード設定 (Enter)",
                                            ColorF(0.20, 0.50, 0.78), ColorF(0.26, 0.60, 0.90), ColorF(Palette::White), true, 15);
             if ((submitTyped || enterCard) && !any_name_editing()) {
                 if (setup_card_input.text.trimmed().isEmpty()) {
@@ -715,18 +784,22 @@ void Main() {
                     }
                 }
             }
+            curY += 94;
 
-            fontSmall(U"クリックで設定 (入力対象に割り当て / 右クリックで解除):").draw(13, Vec2(midPanel.x + 16, midPanel.y + 178), ColorF(0.75, 0.80, 0.86));
+            fontSmall(U"クリックで設定 (入力対象に割り当て / 右クリックで解除):").draw(13, Vec2(midPanel.x + 16, curY), ColorF(0.75, 0.80, 0.86));
+            curY += 22;
             DeckState poolForSelected = get_deck_after_assigned();
             if (selected_player_idx >= 0 && selected_player_idx < static_cast<int>(players.size())
                 && !players[selected_player_idx].is_ai && players[selected_player_idx].card.has_value()) {
                 poolForSelected.put_back(*players[selected_player_idx].card);
             }
-            draw_card_palette(midPanel.y + 202, poolForSelected, [&](CardType c) {
+            draw_card_palette(curY, poolForSelected, [&](CardType c) {
+                for (auto& pl : players) pl.name_edit.active = false;
                 assign_card_to_selected(c);
             });
+            curY += 164;
 
-            if (draw_button(RectF(midPanel.x + 14, midPanel.y + 374, 214, 40), fontReg, U"ランダム配分 (テスト用)",
+            if (draw_button(RectF(midPanel.x + 14, curY, 214, 38), fontReg, U"ランダム配分 (テスト用)",
                             ColorF(0.25, 0.30, 0.42), ColorF(0.34, 0.40, 0.54), ColorF(Palette::White), true, 15)) {
                 for (auto& p : players) p.card = std::nullopt;
                 DeckState tempDeck = deck;
@@ -743,29 +816,34 @@ void Main() {
                 }
                 set_status(U"残り山札から人間プレイヤーへランダムに配分しました。");
             }
-            if (draw_button(RectF(midPanel.x + 238, midPanel.y + 374, 218, 40), fontReg, U"配分をクリア",
+            if (draw_button(RectF(midPanel.x + 238, curY, 218, 38), fontReg, U"配分をクリア",
                             ColorF(0.36, 0.24, 0.26), ColorF(0.48, 0.30, 0.32), ColorF(Palette::White), true, 15)) {
                 for (auto& p : players) p.card = std::nullopt;
                 select_next_unassigned_human();
                 set_status(U"カード配分をクリアしました。");
             }
+            curY += 48;
 
             bool ready = all_active_humans_have_cards();
-            if (draw_button(RectF(midPanel.x + 14, midPanel.y + 430, midPanel.w - 28, 54), fontBold,
+            if (draw_button(RectF(midPanel.x + 14, curY, midPanel.w - 28, 48), fontBold,
                             U"ラウンド開始！ (空Enter でも開始)",
-                            ColorF(0.16, 0.58, 0.36), ColorF(0.20, 0.70, 0.44), ColorF(Palette::White), ready, 20)) {
+                            ColorF(0.16, 0.58, 0.36), ColorF(0.20, 0.70, 0.44), ColorF(Palette::White), ready, 19)) {
                 start_round();
             }
+            curY += 58;
 
-            RectF tipBox(midPanel.x + 14, midPanel.y + 500, midPanel.w - 28, 150);
-            tipBox.rounded(8).draw(ColorF(0.11, 0.13, 0.18));
-            fontSmall(U"【リアル対戦の使い方】").draw(14, Vec2(tipBox.x + 12, tipBox.y + 10), ColorF(0.96, 0.80, 0.35));
-            fontSmall(U"・各プレイヤーごとに左側の [AI / 人間] と名前を自由に設定できます。\n"
-                      U"・人間プレイヤーのカードを入力し「ラウンド開始」を押します。\n"
-                      U"・人間の番はテキストボックスに数値または「c / coyote / コヨーテ」\n"
-                      U"  をタイプして Enter ですぐ次へ進めます。\n"
-                      U"・コヨーテ後はAIのカード(と ? 追加引き)を入力すると山札から除外。")
-                .draw(13, Vec2(tipBox.x + 12, tipBox.y + 34), ColorF(0.76, 0.80, 0.88));
+            double remTipH = (statusBar.y - 10) - curY;
+            if (remTipH >= 64) {
+                RectF tipBox(midPanel.x + 14, curY, midPanel.w - 28, std::min(126.0, remTipH));
+                tipBox.rounded(8).draw(ColorF(0.11, 0.13, 0.18));
+                fontSmall(U"【リアル対戦の使い方】").draw(13, Vec2(tipBox.x + 12, tipBox.y + 8), ColorF(0.96, 0.80, 0.35));
+                String tipText = (remTipH >= 108)
+                    ? (U"・上のボタンまたは左パネルから任意の人間プレイヤーを選んでカード入力。\n"
+                       U"・各行の [AI/人間] 切替・名前編集・↑↓での手番順変更が可能です。\n"
+                       U"・人間の番は数値または「c / coyote / コヨーテ」＋Enter で即確定。")
+                    : U"・上のボタンまたは左パネルから任意の人間プレイヤーを選んでカード入力できます。";
+                fontSmall(tipText).draw(12, Vec2(tipBox.x + 12, tipBox.y + 30), ColorF(0.76, 0.80, 0.88));
+            }
         }
         else if (phase == Phase::Bidding) {
             RectF bidBanner(midPanel.x + 14, midPanel.y + 14, midPanel.w - 28, 84);
