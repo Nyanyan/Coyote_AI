@@ -698,12 +698,14 @@ inline AIAnalysis analyze_and_decide(
 
     double pool_mean = detail::approx_pool_mean(ai_hidden_pool);
     std::vector<bool> opp_l1_dirty(n_active, false);
+    std::vector<int> opp_act_count(n_active, 0);
 
     int prev_bid = 0;
     for (const auto& ev : history) {
         if (ev.is_coyote) break;
         int p_pos = find_active_pos(ev.player_idx);
         if (p_pos >= 0 && p_pos != ai_active_pos && opp_has_dist[p_pos]) {
+            opp_act_count[p_pos]++;
             if (opp_l1_dirty[p_pos]) {
                 CardType p_actual = *visible_cards_by_active_pos[p_pos];
                 std::vector<CardType> p_seen = opp_seen_base[p_pos];
@@ -820,7 +822,17 @@ inline AIAnalysis analyze_and_decide(
                 mix += arch_rho[p][m] * opp_like[p][m][c];
             }
             double like_term = std::max(mix, 1e-9);
-            if (visible_x2) like_term = std::pow(like_term, 0.80);
+            double exp_t = 1.0;
+            if (opp_act_count[p] >= 2) {
+                double k_ex = static_cast<double>(opp_act_count[p] - 1);
+                if (n_active >= 3) {
+                    exp_t = std::max(0.50, 1.0 / (1.0 + 0.30 * k_ex));
+                } else {
+                    exp_t = std::max(0.76, 1.0 / (1.0 + 0.10 * k_ex));
+                }
+            }
+            if (visible_x2) exp_t *= 0.80;
+            if (exp_t < 0.999) like_term = std::pow(like_term, exp_t);
             w *= like_term;
         }
         posterior[c] = w;
